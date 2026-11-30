@@ -17,7 +17,14 @@ Pre-registered (docs/m6_analysis_plan.md), fixed before any real-data run:
   SECONDARY          sensitivity / specificity at the fixed threshold, macro-F1, per-grade
                      results, calibration error, selective prediction, quality-flag strata
 
+M15 presets (docs/m15_cnn.md), same pipeline and evaluation, a stronger model:
+  m15          EfficientNet-B3, Graham normalisation, flip TTA, ordinal penalty; APTOS training only
+               (IDRiD stays external)                                     -> reports/m6_m15
+  m15_multi    the same, plus the IDRiD training photos in training (IDRiD test is then
+               NOT external; the IDRiD-train set is not evaluated)         -> reports/m6_m15_multi
+
     python scripts/m6_triage.py --data-dir data --preset full
+    python scripts/m6_triage.py --data-dir data --preset m15
     python scripts/m6_triage.py --synthetic --preset tiny          # software check, no data needed
 """
 
@@ -49,12 +56,17 @@ from drpinn.triage.metrics import (  # noqa: E402
 from drpinn.triage.model import grad_cam  # noqa: E402
 from drpinn.triage.quality import QualityReference  # noqa: E402
 from drpinn.triage.report import choose_operating_point, triage_card  # noqa: E402
-from drpinn.triage.train import TriageConfig, load_triage, predict_logits, train_triage  # noqa: E402
+from drpinn.triage.train import TriageConfig, load_triage, predict_logits, same_config, train_triage  # noqa: E402
 
 PRESETS = {
     "full": TriageConfig(arch="mobilenet_v3_large", pretrained=True, image_size=512, epochs=20, batch=32, lr=5e-4),
     "quick": TriageConfig(arch="mobilenet_v3_large", pretrained=True, image_size=384, epochs=6, batch=32, lr=5e-4),
     "tiny": TriageConfig(arch="tiny", pretrained=False, image_size=128, epochs=20, batch=16, lr=3e-3),
+    # M15 (docs/m15_cnn.md): settings fixed before training, not tuned on test
+    "m15": TriageConfig(arch="efficientnet_b3", pretrained=True, image_size=512, epochs=20, batch=12, lr=3e-4,
+                        preprocess="graham", tta=True, ordinal_weight=0.25, train_sources="aptos"),
+    "m15_multi": TriageConfig(arch="efficientnet_b3", pretrained=True, image_size=512, epochs=20, batch=12, lr=3e-4,
+                              preprocess="graham", tta=True, ordinal_weight=0.25, train_sources="aptos+idrid"),
 }
 TARGET_SENSITIVITY = 0.90
 UNCERTAIN_SHARE = 0.10
@@ -88,7 +100,11 @@ def read_manifest(data_dir: Path) -> list[dict]:
     return rows
 
 
-def make_sets(rows: list[dict]) -> tuple[dict[str, list[dict]], dict]:
+def make_sets(rows: list[dict], train_sources: str = "aptos") -> tuple[dict[str, list[dict]], dict]:
+    """Sets of the split. train_sources "aptos+idrid" (M15 multi-camera) moves the IDRiD non-test photos
+    into training; the IDRiD official test stays a test set (then in-domain, not external)."""
+    if train_sources not in ("aptos", "aptos+idrid"):
+        raise ValueError("train_sources must be 'aptos' or 'aptos+idrid'")
     sets = {"train": [], "val": [], "test_internal": [], "external_idrid_test": [], "external_idrid_train": []}
     for r in rows:
         if r["dataset"] == "APTOS2019":
@@ -97,6 +113,8 @@ def make_sets(rows: list[dict]) -> tuple[dict[str, list[dict]], dict]:
             # the official IDRiD test set (pre-registered), not photos the manifest moved to "test" as duplicates
             official = r.get("official_split") or r["split"]
             name = "external_idrid_test" if official == "test" else "external_idrid_train"
+            if name == "external_idrid_train" and train_sources == "aptos+idrid":
+                name = "train"
         if name:
             sets[name].append(r)
     used = {r["dup_group"] for r in sets["train"] + sets["val"]}
@@ -105,7 +123,8 @@ def make_sets(rows: list[dict]) -> tuple[dict[str, list[dict]], dict]:
         keep = [r for r in sets[name] if r["dup_group"] not in used]
         dropped[name] = len(sets[name]) - len(keep)
         sets[name] = keep
-    return sets, {"dropped_as_duplicates_of_training": dropped}
+    return sets, {"dropped_as_duplicates_of_training": dropped, "train_sources": train_sources,
+                  "idrid_in_training": train_sources == "aptos+idrid"}
 
 
 def synthetic_manifest(root: Path, n: int, scenario: str, seed: int = 0, size: int = 192) -> list[dict]:
@@ -142,7 +161,7 @@ def _finished_training(ckpt_dir: Path, cfg: TriageConfig) -> tuple[dict, dict] |
     if not last.exists():
         return None
     ck = torch.load(last, map_location="cpu", weights_only=False)
-    if ck.get("config") != cfg.to_dict() or not ck["state"].get("complete"):
+    if not same_config(ck.get("config"), cfg) or not ck["state"].get("complete"):
         return None
     return ck.get("meta", {}), ck["state"]
 
@@ -195,7 +214,8 @@ def headline(results: dict) -> list[str]:
     sets, out = results["sets"], []
     if "external_idrid_test" in sets:
         e = sets["external_idrid_test"]
-        out.append(f"PRIMARY  referable AUC, IDRiD external test (n={e['images']}): {fmt(e['referable']['auc'])}")
+        kind = "external" if results.get("idrid_external", True) else "IN-DOMAIN (IDRiD photos in training)"
+        out.append(f"PRIMARY  referable AUC, IDRiD {kind} test (n={e['images']}): {fmt(e['referable']['auc'])}")
         out.append(f"         at the validation threshold: sensitivity {fmt(e['referable']['sensitivity'])}, "
                    f"specificity {fmt(e['referable']['specificity'])}")
     else:
@@ -323,7 +343,7 @@ def run(out_dir: Path, data_dir: Path | None = None, ckpt_dir: Path | None = Non
     else:
         rows = read_manifest(Path(data_dir))
         source = "APTOS 2019 + IDRiD grading (manifest)"
-    sets, set_info = make_sets(rows)
+    sets, set_info = make_sets(rows, cfg.train_sources)
     if not sets["train"] or not sets["val"]:
         raise FileNotFoundError("no APTOS train/val rows in the manifest: make the APTOS working copy (step 11b) "
                                 "and rebuild the splits (step 11d)")
@@ -341,6 +361,8 @@ def run(out_dir: Path, data_dir: Path | None = None, ckpt_dir: Path | None = Non
     if errors:
         print(f"  {len(errors)} photos could not be read and are left out, e.g. {next(iter(errors.items()))}")
     sets = {k: [r for r in v if _key(r) not in errors] for k, v in sets.items()}
+    if set_info["idrid_in_training"]:
+        sets["external_idrid_train"] = []  # these photos are training photos now
     if done is not None:
         _check_no_leak(done[0], sets, ckpt_dir)
     images = {k: load_cached([_key(r) for r in v], cache_dir) for k, v in sets.items()
@@ -366,13 +388,14 @@ def run(out_dir: Path, data_dir: Path | None = None, ckpt_dir: Path | None = Non
         return status
 
     model, ck = load_triage(ckpt_dir / "best.pt", device)
-    logits = {k: predict_logits(model, x, device) for k, x in images.items() if k != "train"}
+    logits = {k: predict_logits(model, x, device, batch=2 * cfg.batch) for k, x in images.items() if k != "train"}
     temperature = fit_temperature(logits["val"], labels["val"])
     op = choose_operating_point(logits["val"], labels["val"], temperature, TARGET_SENSITIVITY, UNCERTAIN_SHARE)
     qref = QualityReference.fit([quality[_key(r)] for r in sets["train"]])
     flags = {k: [qref.flags(quality[_key(r)]) for r in v] for k, v in sets.items() if v}
 
-    results = {**base, "status": "complete", "split_info": set_info, "set_sizes": {k: len(v) for k, v in sets.items()},
+    results = {**base, "status": "complete", "split_info": set_info,
+               "idrid_external": not set_info["idrid_in_training"], "set_sizes": {k: len(v) for k, v in sets.items()},
                "training": {"best_epoch": state["best_epoch"], "best_val_qwk": state["best_val_qwk"],
                             "history": state["history"]},
                "temperature": temperature, "operating_point": op.to_dict(), "quality_reference": qref.to_dict(),
@@ -382,7 +405,9 @@ def run(out_dir: Path, data_dir: Path | None = None, ckpt_dir: Path | None = Non
         if name not in logits:
             continue
         y = labels[name]
-        results["sets"][name] = {"description": SETS[name],
+        desc = SETS[name] if not (set_info["idrid_in_training"] and name == "external_idrid_test") else \
+            "IDRiD official test (IDRiD training photos were used for training: in-domain, NOT external)"
+        results["sets"][name] = {"description": desc,
                                  **evaluate_set(logits[name], y, temperature, op, flags[name], n_boot, seed)}
         cal = softmax(logits[name], temperature)
         preds[name] = (cal, y)
@@ -417,6 +442,7 @@ def main() -> None:
     ap.add_argument("--cache-dir", default=None, help="resized-image cache (default /content/m6_cache on Colab)")
     ap.add_argument("--preset", choices=list(PRESETS), default="full")
     ap.add_argument("--epochs", type=int, default=None)
+    ap.add_argument("--batch", type=int, default=None, help="smaller batch if the GPU runs out of memory")
     ap.add_argument("--stop-after-epochs", type=int, default=None, help="end this run early; run again to resume")
     ap.add_argument("--bootstrap", type=int, default=2000)
     ap.add_argument("--workers", type=int, default=2)
@@ -427,6 +453,8 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     cfg = PRESETS[a.preset] if a.epochs is None else replace(PRESETS[a.preset], epochs=a.epochs)
+    if a.batch is not None:
+        cfg = replace(cfg, batch=a.batch)
     tag = f"{a.preset}{'_synthetic_' + a.scenario if a.synthetic else ''}"
     out = Path(a.out or root / "reports" / f"m6_{tag}")
     cache = a.cache_dir or ("/content/m6_cache" if Path("/content").is_dir() else None)

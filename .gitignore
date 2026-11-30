@@ -19,3 +19,9 @@ reports/m5_*/overlays/
 reports/m6_*/m6_predictions.csv
 kaggle.json
 *.zip
+# website: local environment, downloaded models, sample photos (shipped in the models release)
+.venv/
+drpinn-models.zip
+sample_photos/
+src/drpinn/api/static/samples/*
+!src/drpinn/api/static/samples/.gitkeep

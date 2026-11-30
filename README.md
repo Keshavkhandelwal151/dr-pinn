@@ -4,6 +4,26 @@
 
 > ⚠️ Research prototype, not a medical device. Model-derived risk estimates are experimental, depend on stated modelling assumptions, and require independent clinical validation.
 
+## Run the website (Windows, macOS, Linux)
+A web workstation (front end by Aditi Malviya, wired to the trained models) for one-photo analysis:
+DR grade with probabilities and uncertainty, referral, Grad-CAM, U-Net vessel and artery/vein map,
+wall-shear-stress ranking, a what-if flow simulator and the evaluation results.
+
+```bash
+git clone https://github.com/Keshavkhandelwal151/dr-pinn.git
+cd dr-pinn
+python run.py            # macOS/Linux may need: python3 run.py      Windows: double-click start_windows.bat
+```
+The first run makes `.venv`, installs PyTorch and the packages (a few minutes), downloads the trained models
+(`drpinn-models.zip`, about 90 MB, from the GitHub release) and opens http://127.0.0.1:8000.
+Later runs start in seconds. Stop with Ctrl+C. If the download fails, get `drpinn-models.zip` from the
+Releases page and run `python run.py --models drpinn-models.zip`.
+
+* Grading: M15 EfficientNet-B3 when its checkpoint is present, else M6 MobileNetV3 (`--triage-preset` in `scripts/m9_serve.py`).
+* Every number on the page comes from the models or from `reports/`; a missing model is reported, not replaced.
+* The original dashboard is at `/classic`. Docker: `docker build -t dr-pinn . && docker run -p 7860:7860 dr-pinn`
+  (put `checkpoints/` and `reports/` in the folder first).
+
 ## Status
 | Milestone | State |
 |---|---|

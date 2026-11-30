@@ -37,9 +37,27 @@ class TriageConfig:
     class_weighting: str = "sqrt"   # "sqrt" (inverse square root of frequency) or "none"
     warmup_epochs: float = 1.0
     seed: int = 0
+    # M15 (defaults = M6 behaviour, so earlier checkpoints still match their settings)
+    preprocess: str = "none"        # "graham": Graham normalisation inside the model (model.TriageNet)
+    tta: bool = False               # average the logits of the photo and its mirror image at evaluation
+    ordinal_weight: float = 0.0     # + weight * class-weighted mean (expected grade - true grade)^2
+    train_sources: str = "aptos"    # "aptos" or "aptos+idrid" (IDRiD non-test photos join training)
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def same_config(saved: dict | None, cfg: TriageConfig) -> bool:
+    """Do saved settings equal `cfg`? Settings missing from older checkpoints take their (M6) defaults."""
+    try:
+        return saved is not None and TriageConfig(**saved).to_dict() == cfg.to_dict()
+    except TypeError:  # a setting this code does not know
+        return False
+
+
+def build_triage_model(cfg: TriageConfig, pretrained: bool | None = None) -> torch.nn.Module:
+    return build_model(cfg.arch, N_GRADES, cfg.pretrained if pretrained is None else pretrained,
+                       preprocess=cfg.preprocess, tta=cfg.tta)
 
 
 def class_weights(grades: NDArray, mode: str = "sqrt", n: int = N_GRADES) -> NDArray:
@@ -59,6 +77,18 @@ def _atomic_save(obj, path: Path) -> None:
     os.replace(tmp, path)
 
 
+def ordinal_penalty(logits: torch.Tensor, y: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    """Class-weighted mean squared distance between the expected grade and the true grade.
+
+    Cross-entropy treats "grade 0 called 4" like "grade 0 called 1"; this term makes far misses cost more,
+    while the model keeps its five probabilities (needed for calibration, M13, M14 and the dashboard).
+    """
+    grades = torch.arange(logits.shape[1], device=logits.device, dtype=logits.dtype)
+    expected = (torch.softmax(logits, 1) * grades).sum(1)
+    w = weights[y]
+    return (w * (expected - y.to(logits.dtype)) ** 2).sum() / w.sum()
+
+
 @torch.no_grad()
 def predict_logits(model: torch.nn.Module, images: NDArray[np.uint8], device="cpu", batch: int = 64) -> NDArray:
     model.eval()
@@ -75,7 +105,7 @@ def load_triage(path: str | Path, device="cpu") -> tuple[torch.nn.Module, dict]:
         raise FileNotFoundError(f"triage model not found: {path} — train it first (notebook step 15)")
     ck = torch.load(path, map_location=device, weights_only=False)
     cfg = TriageConfig(**ck["config"])
-    model = build_model(cfg.arch, N_GRADES, pretrained=False).to(device)
+    model = build_triage_model(cfg, pretrained=False).to(device)
     model.load_state_dict(ck["model"])
     model.eval()
     return model, ck
@@ -88,7 +118,7 @@ def train_triage(train_x: NDArray[np.uint8], train_y: NDArray, val_x: NDArray[np
     ckpt_dir = Path(ckpt_dir)
     last, best = ckpt_dir / "last.pt", ckpt_dir / "best.pt"
     torch.manual_seed(cfg.seed)
-    model = build_model(cfg.arch, N_GRADES, cfg.pretrained).to(device)
+    model = build_triage_model(cfg).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     steps_per_epoch = max(1, math.ceil(len(train_x) / cfg.batch))
     total, warm = cfg.epochs * steps_per_epoch, max(1, int(cfg.warmup_epochs * steps_per_epoch))
@@ -100,7 +130,7 @@ def train_triage(train_x: NDArray[np.uint8], train_y: NDArray, val_x: NDArray[np
     state = {"epoch": 0, "history": [], "best_epoch": 0, "best_val_qwk": -np.inf, "complete": False}
     if last.exists():
         ck = torch.load(last, map_location=device, weights_only=False)
-        if ck.get("config") != cfg.to_dict():
+        if not same_config(ck.get("config"), cfg):
             raise ValueError(f"{last} was trained with different settings; delete the folder or change --ckpt-dir")
         model.load_state_dict(ck["model"])
         state = ck["state"]
@@ -130,13 +160,16 @@ def train_triage(train_x: NDArray[np.uint8], train_y: NDArray, val_x: NDArray[np
             with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp):
                 logits = model(x)
             loss = F.cross_entropy(logits.float(), y, weight=weights, label_smoothing=cfg.label_smoothing)
+            if cfg.ordinal_weight:
+                loss = loss + cfg.ordinal_weight * ordinal_penalty(logits.float(), y, weights)
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.step(opt)
             scaler.update()
             sched.step()
             losses.append(float(loss.detach()))
-        val_logits = predict_logits(model, val_x, device)
+        # prediction batch scales with the training batch: EfficientNet-B3 at 512 px needs ~8x MobileNet's memory
+        val_logits = predict_logits(model, val_x, device, batch=2 * cfg.batch)
         val_pred = val_logits.argmax(1)
         rec = {"epoch": ep + 1, "train_loss": float(np.mean(losses)), "val_loss": nll(val_logits, val_y),
                "val_qwk": quadratic_weighted_kappa(val_y, val_pred), "val_accuracy": float((val_pred == val_y).mean()),

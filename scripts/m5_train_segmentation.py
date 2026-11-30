@@ -9,9 +9,17 @@
          with RITE, tested on the 20 DRIVE test photos against RITE's vessel
          reference (DRIVE's second observer) and A/V labels.
 
+Optional HRF-AV (--hrf-dir, M14): the 45 HRF photos with the Hemelings 2019
+A/V labels, rescaled to the working scale. HRF photos 1-10 of each category
+join EVERY training fold and the final model; cross-validation still scores
+only DRIVE photos, so CV numbers stay comparable with runs without HRF. HRF
+photos 11-15 of each category are an extra held-out test set, reported
+separately. Use a new --out / --ckpt-dir so earlier runs are kept.
+
 Checkpoints are saved during training and resumed automatically.
 
     python scripts/m5_train_segmentation.py --drive-dir data/DRIVE --rite-dir data/RITE --mode both
+    python scripts/m5_train_segmentation.py --preset av --hrf-dir data/HRF --out reports/m5_av_hrf --ckpt-dir checkpoints/m5_av_hrf
     python scripts/m5_train_segmentation.py --synthetic /tmp/fake_m5 --preset tiny   # software test only
 """
 
@@ -34,7 +42,7 @@ import torch  # noqa: E402
 from drpinn.datasets.splits import drive_fold  # noqa: E402
 from drpinn.evaluation import r2_score  # noqa: E402
 from drpinn.segmentation.av import av_graphs, av_label_map, masks_from_probabilities  # noqa: E402
-from drpinn.segmentation.data import load_drive_rite  # noqa: E402
+from drpinn.segmentation.data import is_drive_photo, load_segmentation_samples  # noqa: E402
 from drpinn.segmentation.infer import predict_image  # noqa: E402
 from drpinn.segmentation.metrics import av_label_metrics, av_metrics, segmentation_metrics  # noqa: E402
 from drpinn.segmentation.train import TrainConfig, train, write_json  # noqa: E402
@@ -149,32 +157,39 @@ def write_rows(rows: list[dict], path: Path) -> None:
 
 
 def run(drive_dir, rite_dir, out_dir, ckpt_dir, mode="both", folds=(0, 1, 2, 3, 4), preset="full",
-        device=None, overlays=2, iterations=None, seed=0) -> dict:
+        device=None, overlays=2, iterations=None, seed=0, hrf_dir=None) -> dict:
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     out_dir, ckpt_dir = Path(out_dir), Path(ckpt_dir)
     cfg = replace(PRESETS[preset], seed=seed)
     if iterations:
         cfg = replace(cfg, iterations=int(iterations))
     t_load = time.perf_counter()
-    samples = load_drive_rite(drive_dir, rite_dir)
+    samples = load_segmentation_samples(drive_dir, rite_dir, hrf_dir)
     train_pool = [s for s in samples if s.split == "train"]
     test_pool = [s for s in samples if s.split == "test"]
-    if not train_pool:
+    if not any(is_drive_photo(s.image_id) for s in train_pool):
         raise FileNotFoundError(f"no annotated DRIVE training photos found under {drive_dir}")
+    n_hrf = sum(not is_drive_photo(s.image_id) for s in samples)
+    if hrf_dir is not None and n_hrf == 0:
+        raise FileNotFoundError(f"--hrf-dir {hrf_dir}: no HRF photo + A/V map pairs found (see datasets/hrf.py)")
     use_av = any(s.has_av for s in train_pool)
     env = {"device": device, "gpu": torch.cuda.get_device_name(0) if device.startswith("cuda") else None,
            "torch": torch.__version__, "python": platform.python_version()}
     print(f"{len(train_pool)} annotated training photos, {len(test_pool)} test photos; "
-          f"artery/vein labels: {'yes (RITE)' if use_av else 'no (RITE not found) - vessel model only'}; "
+          f"artery/vein labels: {'yes (RITE' + (' + HRF-AV' if n_hrf else '') + ')' if use_av else 'no (RITE not found) - vessel model only'}; "
           f"device {device}{' (' + env['gpu'] + ')' if env['gpu'] else ''}; loaded in {time.perf_counter() - t_load:.0f} s", flush=True)
     results = {"preset": preset, "config": cfg.to_dict(), "environment": env, "use_av": use_av,
-               "train_photos": [s.image_id for s in train_pool], "test_photos": [s.image_id for s in test_pool]}
+               "train_photos": [s.image_id for s in train_pool], "test_photos": [s.image_id for s in test_pool],
+               "hrf": {"used": bool(n_hrf), "dir": str(hrf_dir) if hrf_dir else None,
+                       "note": "HRF 1-10 per category in every training fold; 11-15 held-out test"} if n_hrf else
+               {"used": False}}
 
     if mode in ("cv", "both"):
         rows = []
         for k in folds:
-            val = [s for s in train_pool if drive_fold(s.image_id) == k]
-            trn = [s for s in train_pool if drive_fold(s.image_id) != k]
+            # folds are defined on DRIVE photos only; other training photos (HRF) are in every training fold
+            val = [s for s in train_pool if is_drive_photo(s.image_id) and drive_fold(s.image_id) == k]
+            trn = [s for s in train_pool if s.image_id not in {v.image_id for v in val}]
             if not val or not trn:
                 print(f"fold {k}: skipped (no {'validation' if not val else 'training'} photos)")
                 continue
@@ -199,6 +214,11 @@ def run(drive_dir, rite_dir, out_dir, ckpt_dir, mode="both", folds=(0, 1, 2, 3, 
                     for j, s in enumerate(test_pool)]
             results["test"] = {"per_image": rows, "summary": summarise(rows),
                                "note": "held-out DRIVE test photos; vessel reference = DRIVE 2nd observer (via RITE)"}
+            if n_hrf:
+                by = {"DRIVE/RITE": [r for r in rows if is_drive_photo(r["image_id"])],
+                      "HRF-AV": [r for r in rows if not is_drive_photo(r["image_id"])]}
+                results["test"]["summary_by_source"] = {k: summarise(v) for k, v in by.items() if v}
+                results["test"]["note"] += "; HRF photos 11-15 per category (reference: HRF manual + Hemelings A/V)"
             write_rows(rows, out_dir / "test_per_image.csv")
         else:
             results["test"] = {"note": "no test photos (needs RITE): only cross-validation results are available"}
@@ -219,16 +239,21 @@ def main() -> None:
     ap.add_argument("--iterations", type=int, default=None)
     ap.add_argument("--overlays", type=int, default=2)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--hrf-dir", default=None, help="add HRF photos + HRF A/V labels (M14; off unless given)")
     ap.add_argument("--synthetic", default=None, help="write FAKE DRIVE+RITE here first (software test only)")
     a = ap.parse_args()
-    drive, rite = a.drive_dir, a.rite_dir
+    drive, rite, hrf = a.drive_dir, a.rite_dir, a.hrf_dir
     if a.synthetic:
         from drpinn.datasets.synthetic import make_fake_drive_rite
         make_fake_drive_rite(a.synthetic)
         drive, rite = str(Path(a.synthetic) / "DRIVE"), str(Path(a.synthetic) / "RITE")
+        if hrf:
+            from drpinn.datasets.synthetic import make_fake_hrf
+            make_fake_hrf(Path(a.synthetic) / "HRF")
+            hrf = str(Path(a.synthetic) / "HRF")
         print("SYNTHETIC data — software test only, not results", flush=True)
     r = run(drive, rite, a.out, a.ckpt_dir, a.mode, tuple(int(x) for x in a.folds.split(",")), a.preset,
-            iterations=a.iterations, overlays=a.overlays, seed=a.seed)
+            iterations=a.iterations, overlays=a.overlays, seed=a.seed, hrf_dir=hrf)
     for part in ("cv", "test"):
         s = r.get(part, {}).get("summary")
         if s:

@@ -146,6 +146,31 @@ def _normalise(x: torch.Tensor) -> torch.Tensor:
     return (x - mean) / std
 
 
+def graham_normalise(x01: torch.Tensor, sigma_frac: float = 1 / 60, erode_frac: float = 0.05,
+                     gain: float = 4.0) -> torch.Tensor:
+    """Ben Graham's fundus normalisation (Kaggle DR 2015): gain * (I - Gaussian blur of I) + 0.5.
+
+    Removes the photo's overall colour and brightness, which differ between cameras and clinics, and keeps local
+    contrast (vessels, lesions). (B, 3, H, W) in [0, 1] -> same; outside the field of view (and a rim of
+    `erode_frac` x width, where the blur mixes in the black border) is set to mid-grey 0.5. sigma = width / 60,
+    i.e. radius / 30 as in the original.
+    """
+    b, c, h, w = x01.shape
+    sigma = max(0.5, sigma_frac * w)
+    r = int(math.ceil(3 * sigma))
+    t = torch.arange(-r, r + 1, device=x01.device, dtype=torch.float32)
+    k = torch.exp(-(t ** 2) / (2 * sigma ** 2))
+    k = (k / k.sum()).to(x01.dtype)
+    blur = F.pad(x01, (r, r, r, r), mode="replicate")
+    blur = F.conv2d(blur, k.view(1, 1, 1, -1).repeat(c, 1, 1, 1), groups=c)
+    blur = F.conv2d(blur, k.view(1, 1, -1, 1).repeat(c, 1, 1, 1), groups=c)
+    fov = (x01.amax(1, keepdim=True) > 0.04).to(x01.dtype)
+    e = max(1, round(erode_frac * w)) | 1
+    fov = 1 - F.max_pool2d(1 - fov, e, stride=1, padding=e // 2)
+    out = (gain * (x01 - blur) + 0.5).clamp(0, 1)
+    return out * fov + 0.5 * (1 - fov)
+
+
 def to_input(batch: NDArray[np.uint8] | torch.Tensor, device="cpu") -> torch.Tensor:
     """uint8 (B, H, W, 3) -> normalised float (B, 3, H, W), no augmentation."""
     x = torch.from_numpy(np.array(batch, np.uint8)).to(device).permute(0, 3, 1, 2).float() / 255

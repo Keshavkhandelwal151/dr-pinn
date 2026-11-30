@@ -1,4 +1,4 @@
-"""Training samples (DRIVE vessels + optional RITE artery/vein labels) and a patch sampler."""
+"""Training samples (DRIVE vessels + optional RITE / HRF artery/vein labels) and a patch sampler."""
 
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ from .preprocess import preprocess
 
 @dataclass
 class SegSample:
-    image_id: str                         # DRIVE/RITE photo number, e.g. "21"
-    split: str                            # "train" (DRIVE training 21-40) or "test" (1-20)
+    image_id: str                         # DRIVE/RITE photo number, e.g. "21"; HRF: "HRF_01_dr"
+    split: str                            # "train" (DRIVE training 21-40, HRF 1-10) or "test" (1-20, HRF 11-15)
     image: NDArray[np.float32]            # preprocessed (4, H, W)
     rgb: NDArray[np.uint8]
     fov: NDArray[np.bool_]
@@ -80,6 +80,62 @@ def load_drive_rite(drive_dir: str | Path | None, rite_dir: str | Path | None = 
                                          load_binary(r.extra["vessel"]) & fov,
                                          "RITE test (DRIVE 2nd observer)", av)
     return [samples[k] for k in sorted(samples, key=int)]
+
+
+def is_drive_photo(image_id: str) -> bool:
+    """DRIVE/RITE photos have plain numeric ids; other sources (HRF) are prefixed."""
+    return str(image_id).isdigit()
+
+
+def load_hrf(hrf_dir: str | Path, work_fov_px: int = 540) -> list[SegSample]:
+    """HRF photos with HRF A/V labels, rescaled so the field of view is `work_fov_px` across.
+
+    The scale uses the same rule as inference (api.service, M14): equal-area
+    diameter of the field of view. HRF is 3504 x 2336 px; at the DRIVE-like
+    working scale a photo is about 580 x 390 px. Split fixed by datasets.hrf.hrf_split.
+    """
+    from PIL import Image
+
+    from ..datasets.hrf import decode_hrf_av, downscale_labels, find_hrf
+    from .preprocess import estimate_fov
+
+    out = []
+    for r in find_hrf(hrf_dir).records:
+        if r.image is None or (r.av is None and r.vessel is None):
+            continue
+        rgb_full = load_rgb(r.image)
+        h, w = rgb_full.shape[:2]
+        if r.fov is not None:
+            fov_full = load_binary(r.fov)
+        else:
+            small = np.asarray(Image.fromarray(rgb_full).resize((w // 4, h // 4), Image.BILINEAR))
+            fov_full = np.asarray(Image.fromarray(estimate_fov(small)).resize((w, h), Image.NEAREST))
+        scale = work_fov_px / (2 * np.sqrt(fov_full.sum() / np.pi))
+        size = (max(1, round(w * scale)), max(1, round(h * scale)))
+        rgb = np.asarray(Image.fromarray(rgb_full).resize(size, Image.LANCZOS))
+        fov = np.asarray(Image.fromarray(fov_full.astype(np.float32)).resize(size, Image.BOX)) >= 0.5
+        if r.av is not None:
+            lab_full = decode_hrf_av(load_rgb(r.av))
+            if lab_full.shape != (h, w):
+                raise ValueError(f"HRF A/V map {r.image_id} does not match its photo size")
+            av = downscale_labels(lab_full, (size[1], size[0]))
+            av[~fov] = 0
+            vessel = av > 0
+        else:
+            av = None
+            vessel = downscale_labels(load_binary(r.vessel).astype(np.uint8) * 4, (size[1], size[0])) > 0
+            vessel &= fov
+        out.append(SegSample(f"HRF_{r.image_id}", r.split, preprocess(rgb, fov), rgb, fov, vessel,
+                             "HRF manual (A/V: Hemelings 2019)", av))
+    return out
+
+
+def load_segmentation_samples(drive_dir, rite_dir=None, hrf_dir=None, work_fov_px: int = 540) -> list[SegSample]:
+    """DRIVE + RITE (as load_drive_rite) plus HRF-AV photos when `hrf_dir` is given."""
+    samples = load_drive_rite(drive_dir, rite_dir)
+    if hrf_dir is not None and Path(hrf_dir).exists():
+        samples += load_hrf(hrf_dir, work_fov_px)
+    return samples
 
 
 def augment(x: NDArray, y: NDArray, w: NDArray, rng: np.random.Generator):

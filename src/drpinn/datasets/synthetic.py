@@ -221,3 +221,35 @@ def _write_rite(root: Path, k: int, split: str, img, vessels, artery, vein) -> N
     _save(img, root / "RITE" / split / "images" / f"{k:02d}_{split}.tif")
     _save(av, root / "RITE" / split / "av" / f"{k:02d}_{split}.png")
     _save((vessels * 255).astype(np.uint8), root / "RITE" / split / "vessel" / f"{k:02d}_{split}.png")
+
+
+def make_fake_hrf(root: str | Path, numbers=(1, 2, 11), size: int = 216, seed: int = 0) -> dict:
+    """FAKE HRF photos + HRF A/V maps in the official layout (software testing only).
+
+    images/<id>.JPG, manual1/<id>.tif, mask/<id>_mask.tif and HRF_AV_GT/<id>_AVmanual.png,
+    for photo numbers `numbers` of each category (default: two train photos, one test photo).
+    Photos are wider than tall (as HRF, 3:2) with the field of view clipped top and bottom.
+    Green marks crossings AND a short unclassified stretch, as in the real HRF A/V maps.
+    """
+    root = Path(root)
+    ids = []
+    for n in numbers:
+        for cat in ("dr", "g", "h"):
+            k = len(ids)
+            img, vessels, fov, artery, vein = fake_fundus_av(size, 9100 + 131 * seed + k)
+            h = round(size * 2 / 3)
+            top = (size - h) // 2
+            img, vessels, fov, artery, vein = (a[top:top + h] for a in (img, vessels, fov, artery, vein))
+            iid = f"{n:02d}_{cat}"
+            av = np.zeros((*vessels.shape, 3), np.uint8)
+            av[artery & ~vein] = (255, 0, 0)
+            av[vein & ~artery] = (0, 0, 255)
+            green = (artery & vein) | (vessels & ~artery & ~vein)
+            green[: h // 6] |= vessels[: h // 6]  # an unclassified stretch near the top edge
+            av[green] = (0, 255, 0)
+            _save(img, root / "images" / f"{iid}.JPG", "JPEG", quality=95)
+            _save((vessels * 255).astype(np.uint8), root / "manual1" / f"{iid}.tif")
+            _save((fov * 255).astype(np.uint8), root / "mask" / f"{iid}_mask.tif")
+            _save(av, root / "HRF_AV_GT" / f"{iid}_AVmanual.png")
+            ids.append(iid)
+    return {"ids": ids, "synthetic": True}

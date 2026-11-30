@@ -98,6 +98,30 @@ def _ring(img: NDArray[np.uint8], centre_rc, diameter, colour=(0, 255, 0)) -> ND
     return out
 
 
+def _ring_rgba(img_rgba: NDArray[np.uint8], centre_rc, diameter, colour=(34, 197, 94, 255),
+               width_px: float = 3) -> NDArray[np.uint8]:
+    """Optic-disc ring drawn on a transparent (RGBA) layer."""
+    out = img_rgba.copy()
+    yy, xx = np.mgrid[:out.shape[0], :out.shape[1]]
+    d = np.hypot(yy - centre_rc[0], xx - centre_rc[1])
+    out[np.abs(d - diameter / 2) <= max(1.5, float(width_px))] = colour
+    return out
+
+
+def _heat_rgba(heat: NDArray, mask: NDArray[np.bool_] | None = None, alpha: float = 0.85) -> NDArray[np.uint8]:
+    """Heat map alone on a transparent layer, for the website's 'mask only' view."""
+    from matplotlib import colormaps
+
+    h, w = heat.shape[:2]
+    out = np.zeros((h, w, 4), dtype=np.uint8)
+    v = np.clip(np.nan_to_num(heat), 0, 1)
+    rgb = (colormaps["inferno"](v)[..., :3] * 255).astype(np.uint8)
+    keep = (v > 0.04) if mask is None else (mask & (v > 0.04))
+    out[keep, :3] = rgb[keep]
+    out[keep, 3] = (np.clip(v[keep] * 1.15, 0.45, 1.0) * alpha * 255).astype(np.uint8)
+    return out
+
+
 def clean_json(x):
     """NaN/inf -> None and numpy -> Python, so the response is valid JSON."""
     if isinstance(x, dict):
@@ -189,6 +213,7 @@ class Analyser:
     def health(self) -> dict:
         shear_ok = self.status["vessels"]["available"] and self.status["vessels"].get("artery_vein", False)
         return clean_json({"version": __version__, "device": self.device, "disclaimer": DISCLAIMER,
+                           "triage_preset": self.cfg.triage_preset,
                            "components": {**self.status, "quality": {"available": True,
                                           "detail": "relative to APTOS training photos" if self.triage
                                           else "absolute rules only (no M6 results)"},
@@ -272,7 +297,9 @@ class Analyser:
         res = {"available": True, **card, "operating_point": op.to_dict(), "model": self.triage["arch"]}
         if images:
             cam = grad_cam(model, to_input(sq[None], self.device), "referable")[0]
-            res["gradcam_png"] = png_b64(_heat(sq, cam, 0.45, sq.max(axis=2) > 10))
+            fov_sq = sq.max(axis=2) > 10
+            res["gradcam_png"] = png_b64(_heat(sq, cam, 0.45, fov_sq))
+            res["gradcam_mask_png"] = png_b64(_heat_rgba(cam, fov_sq, alpha=0.88))
             res["input_png"] = png_b64(sq)
         return res
 
@@ -291,6 +318,11 @@ class Analyser:
             ov[artery & fov_w] = (220, 40, 40)
             ov[vein & fov_w] = (40, 90, 230)
             vessels["overlay_png"] = png_b64(_ring(ov, disc_rc, disc_d))
+            m = np.zeros((*fov_w.shape, 4), dtype=np.uint8)
+            m[vessel & fov_w] = (240, 240, 240, 220)
+            m[artery & fov_w] = (239, 68, 68, 255)
+            m[vein & fov_w] = (59, 130, 246, 255)
+            vessels["mask_png"] = png_b64(_ring_rgba(m, disc_rc, disc_d))
         if not vessels["artery_vein"]:
             return vessels, {"available": False, "detail": "the vessel model has no artery/vein training"}
         try:
@@ -322,6 +354,7 @@ class Analyser:
             hi = np.kron(np.nan_to_num(grid["high_shear_mc"], nan=0.0), np.ones((p, p)))[:fov_w.shape[0], :fov_w.shape[1]]
             has = np.kron(np.isfinite(grid["high_shear_mc"]), np.ones((p, p), bool))[:fov_w.shape[0], :fov_w.shape[1]]
             shear["overlay_png"] = png_b64(_ring(_heat(rgb_w, hi, 0.55, has), disc_rc, disc_d, (0, 255, 0)))
+            shear["heatmap_png"] = png_b64(_ring_rgba(_heat_rgba(hi, has, alpha=0.92), disc_rc, disc_d))
         return vessels, shear
 
 

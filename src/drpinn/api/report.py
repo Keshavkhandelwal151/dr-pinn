@@ -1,6 +1,6 @@
 """Saved dashboard: one analysed photo as a self-contained HTML page (no server, any browser, works offline).
 
-Uses the same page as the live dashboard (static/index.html) with the result
+Uses the same page as the classic dashboard (static/index_keshav_dashboard.html, served at /classic) with the result
 embedded, so the two always look the same. Used by notebook step 16c, which
 also shows it inside the notebook (no Colab port link needed, e.g. in Firefox).
 """
@@ -17,7 +17,7 @@ import numpy as np
 
 from .service import clean_json
 
-STATIC = Path(__file__).parent / "static" / "index.html"
+STATIC = Path(__file__).parent / "static" / "index_keshav_dashboard.html"  # the classic dashboard (/classic)
 
 
 def _jpg_b64(rgb, side: int = 900) -> str:

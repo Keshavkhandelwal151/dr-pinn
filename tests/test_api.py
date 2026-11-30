@@ -126,7 +126,14 @@ def test_upload_size_limit(tmp_path):
 
 def test_dashboard_and_health_are_served(client):
     page = client.get("/")
-    assert page.status_code == 200 and "Research prototype" in page.text and "api/analyse" in page.text
+    assert page.status_code == 200 and "Research prototype" in page.text and "/static/app.js" in page.text
+    assert "api/analyse" in client.get("/static/app.js").text
+    classic = client.get("/classic")
+    assert classic.status_code == 200 and "api/analyse" in classic.text
+    m = client.get("/api/metrics").json()
+    assert set(m) == {"active_triage", "triage", "vessels"}
+    sim = client.post("/api/simulate", json={"stenosis_pct": 50}).json()
+    assert sim["inflow_reduction_pct"] > 0 and sim["stenosed_segment_wss_ratio"] > 1
     h = client.get("/api/health").json()
     assert h["components"]["triage"]["available"] and h["components"]["shear"]["available"]
 

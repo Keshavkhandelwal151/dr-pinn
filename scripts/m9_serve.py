@@ -11,6 +11,7 @@ reports/m6_<preset>/m6_results.json (triage), checkpoints/m5_<preset>/final.pt
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -21,9 +22,10 @@ def main() -> None:
     root = Path(__file__).resolve().parents[1]
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--project", default=str(root))
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8000)
-    ap.add_argument("--triage-preset", default="full", choices=["full", "quick"])
+    ap.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8000)))
+    ap.add_argument("--triage-preset", default="auto", choices=["auto", "m15", "full", "quick"],
+                    help="auto = M15 (EfficientNet-B3) if its checkpoint and report exist, else M6 full")
     ap.add_argument("--seg-preset", default="full", choices=["full", "quick"])
     ap.add_argument("--mc-samples", type=int, default=50)
     ap.add_argument("--device", default=None)
@@ -34,7 +36,13 @@ def main() -> None:
     from drpinn.api.app import create_app
     from drpinn.api.service import ServiceConfig
 
-    cfg = ServiceConfig(project=Path(a.project), triage_preset=a.triage_preset, seg_preset=a.seg_preset,
+    preset = a.triage_preset
+    if preset == "auto":
+        proj = Path(a.project)
+        preset = "m15" if ((proj / "checkpoints/m6_m15/best.pt").exists()
+                           and (proj / "reports/m6_m15/m6_results.json").exists()) else "full"
+        print(f"Triage model: {preset} (auto)")
+    cfg = ServiceConfig(project=Path(a.project), triage_preset=preset, seg_preset=a.seg_preset,
                         device=a.device, mc_samples=a.mc_samples)
     print(f"Dashboard: http://{a.host}:{a.port}/   (research prototype, not a medical device)")
     uvicorn.run(create_app(config=cfg), host=a.host, port=a.port, log_level="info")
