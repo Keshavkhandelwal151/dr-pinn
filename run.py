@@ -3,6 +3,7 @@
     python run.py                          first run: makes .venv, installs packages, gets the models
     python run.py --models PATH            use a local folder or .zip with checkpoints/ and reports/
     python run.py --port 8080 --no-browser
+    python run.py --data ~/Downloads/dr-data/data   browse your own datasets (needs splits/manifest.csv)
 
 The trained models are not stored in git. If checkpoints/ is missing, run.py downloads
 drpinn-models.zip from the GitHub release named in MODELS_URL (or the DRPINN_MODELS_URL
@@ -130,6 +131,7 @@ def main() -> None:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--data", help="your datasets folder (with splits/manifest.csv), to browse them in the website")
     a = ap.parse_args()
     if sys.version_info < (3, 10):
         sys.exit(f"Python 3.10 or newer is needed (this is {sys.version.split()[0]}).")
@@ -150,8 +152,10 @@ def main() -> None:
                     time.sleep(1)
         threading.Thread(target=opener, daemon=True).start()
     try:
-        subprocess.call([str(venv_python()), "scripts/m9_serve.py", "--project", ".", "--host", a.host,
-                         "--port", str(a.port)])
+        cmd = [str(venv_python()), "scripts/m9_serve.py", "--project", ".", "--host", a.host, "--port", str(a.port)]
+        if a.data:
+            cmd += ["--data-dir", str(Path(a.data).expanduser().resolve())]
+        subprocess.call(cmd)
     except KeyboardInterrupt:
         pass
 

@@ -29,6 +29,7 @@ def main() -> None:
     ap.add_argument("--seg-preset", default="full", choices=["full", "quick"])
     ap.add_argument("--mc-samples", type=int, default=50)
     ap.add_argument("--device", default=None)
+    ap.add_argument("--data-dir", default=None, help="datasets folder with splits/manifest.csv (default <project>/data)")
     a = ap.parse_args()
 
     import uvicorn
@@ -43,7 +44,8 @@ def main() -> None:
                            and (proj / "reports/m6_m15/m6_results.json").exists()) else "full"
         print(f"Triage model: {preset} (auto)")
     cfg = ServiceConfig(project=Path(a.project), triage_preset=preset, seg_preset=a.seg_preset,
-                        device=a.device, mc_samples=a.mc_samples)
+                        device=a.device, mc_samples=a.mc_samples,
+                        data_dir=Path(a.data_dir).expanduser() if a.data_dir else None)
     print(f"Dashboard: http://{a.host}:{a.port}/   (research prototype, not a medical device)")
     uvicorn.run(create_app(config=cfg), host=a.host, port=a.port, log_level="info")
 

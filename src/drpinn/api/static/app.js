@@ -87,6 +87,7 @@
   let lastResult = null;
   let currentFile = null;
   let currentName = "";
+  let currentTruth = null;  // {grade, role} when the photo comes with a dataset label
 
   function clearResults(msg) {
     lastResult = null;
@@ -133,6 +134,13 @@
     setImg("viewWssMask", sh.heatmap_png);
 
     const notes = [];
+    if (currentTruth) {
+      const g = currentTruth.grade;
+      const verdict = g == null || !t.available ? "" : (g === t.grade ? " ✓ same as predicted" :
+        ` ✗ predicted ${t.grade}` + ((g >= 2) === (t.priority === "higher priority") ? " (referral decision still right)" : " (referral decision wrong)"));
+      notes.push(`<b>Dataset label:</b> ${g == null ? "no DR grade" : "grade " + g}${verdict}` +
+        (currentTruth.role ? `<br><span style="color:var(--ink-muted);">${esc(currentTruth.role)}</span>` : ""));
+    }
     if (t.available) {
       notes.push(`Uncertainty (normalised entropy): <b>${num(t.uncertainty, 2)}</b>` +
         (t.operating_point?.uncertainty_limit != null ? ` (limit ${num(t.operating_point.uncertainty_limit, 2)})` : ""));
@@ -181,7 +189,8 @@
     }
   }
 
-  function loadPhoto(file, name, url) {
+  function loadPhoto(file, name, url, truth = null) {
+    currentTruth = truth;
     currentFile = file;
     currentName = name;
     $("viewFundusBase").src = url;
@@ -236,13 +245,66 @@
         const url = "/static/samples/" + it.file;
         const blob = await (await fetch(url)).blob();
         const f = new File([blob], it.file, { type: blob.type || "image/jpeg" });
-        loadPhoto(f, it.title, url);
+        loadPhoto(f, it.title, url, it.true_grade == null ? null : { grade: it.true_grade, role: it.source });
         analyse(f, it.title);
       };
       row.appendChild(card);
     });
   }
 
+
+  // ---------------------------------------------------------------- your datasets (data/splits/manifest.csv)
+  const ds = { offset: 0, limit: 30, total: 0 };
+  async function loadDatasets() {
+    let st;
+    try { st = await (await fetch("/api/datasets")).json(); } catch (e) { return; }
+    if (!st.available) { $("datasetStatus").textContent = st.detail; return; }
+    $("datasetStatus").textContent = `${st.photos} photos in ${st.data_dir}`;
+    $("datasetControls").style.display = "";
+    const names = Object.keys(st.counts);
+    $("dsDataset").innerHTML = `<option value="">all datasets</option>` + names.map((n) => `<option>${esc(n)}</option>`).join("");
+    const splits = [...new Set(names.flatMap((n) => Object.keys(st.counts[n])))];
+    $("dsSplit").innerHTML = `<option value="">any split</option>` + splits.map((n) => `<option>${esc(n)}</option>`).join("");
+    if (names.includes("IDRiD")) { $("dsDataset").value = "IDRiD"; }
+    ["dsDataset", "dsSplit", "dsGrade"].forEach((id) => ($(id).onchange = () => { ds.offset = 0; listDataset(); }));
+    $("dsPrev").onclick = () => { ds.offset = Math.max(0, ds.offset - ds.limit); listDataset(); };
+    $("dsNext").onclick = () => { if (ds.offset + ds.limit < ds.total) { ds.offset += ds.limit; listDataset(); } };
+    $("dsRandom").onclick = async () => {
+      if (!ds.total) return;
+      const r = await (await fetch(dsQuery(Math.floor(Math.random() * ds.total), 1))).json();
+      if (r.items[0]) openDatasetPhoto(r.items[0]);
+    };
+    listDataset();
+  }
+  function dsQuery(offset, limit) {
+    const q = new URLSearchParams({ dataset: $("dsDataset").value, split: $("dsSplit").value, offset, limit });
+    if ($("dsGrade").value !== "") q.set("grade", $("dsGrade").value);
+    return "/api/datasets/photos?" + q;
+  }
+  async function listDataset() {
+    const r = await (await fetch(dsQuery(ds.offset, ds.limit))).json();
+    ds.total = r.total;
+    $("dsPage").textContent = r.total ? `${ds.offset + 1}–${Math.min(ds.offset + ds.limit, r.total)} of ${r.total}` : "no photos";
+    $("dsList").innerHTML = "";
+    r.items.forEach((it) => {
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex;justify-content:space-between;gap:8px;padding:5px 8px;font-size:12px;cursor:pointer;border-bottom:1px solid var(--border);" + (it.exists ? "" : "opacity:.45;");
+      row.innerHTML = `<span>${esc(it.dataset)} · ${esc(it.image_id)} <span style="color:var(--ink-muted);">(${esc(it.split)})</span></span>` +
+        `<span style="font-family:var(--font-mono);">${it.dr_grade == null ? "—" : "grade " + it.dr_grade}</span>`;
+      row.title = it.exists ? it.role : "file missing on this computer";
+      if (it.exists) row.onclick = () => openDatasetPhoto(it);
+      $("dsList").appendChild(row);
+    });
+  }
+  async function openDatasetPhoto(it) {
+    document.querySelectorAll(".sample-chip-card").forEach((c) => c.classList.remove("active"));
+    const url = "/api/datasets/photo/" + it.id;
+    const blob = await (await fetch(url)).blob();
+    const name = `${it.dataset} ${it.image_id}`;
+    const f = new File([blob], it.image_id + (blob.type === "image/png" ? ".png" : ".jpg"), { type: blob.type });
+    loadPhoto(f, name, URL.createObjectURL(blob), { grade: it.dr_grade, role: it.role });
+    analyse(f, name);
+  }
   // ---------------------------------------------------------------- what-if simulator (server solves it)
   let simTimer = null;
   async function updateSim() {
@@ -342,6 +404,7 @@
   recalcVitals();
   setLayer("fundus");
   loadSamples();
+  loadDatasets();
   loadMetrics();
   updateSim();
   checkHealth();

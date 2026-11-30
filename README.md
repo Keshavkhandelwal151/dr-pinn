@@ -19,6 +19,11 @@ The first run makes `.venv`, installs PyTorch and the packages (a few minutes), 
 Later runs start in seconds. Stop with Ctrl+C. If the download fails, get `drpinn-models.zip` from the
 Releases page and run `python run.py --models drpinn-models.zip`.
 
+* **Your own datasets:** if you have the data (the `data/` folder of this project, with `splits/manifest.csv`
+  from `scripts/m4_prepare_datasets.py` / notebook step 11d), the Workstation lists every APTOS, IDRiD, DRIVE…
+  photo with its label, filtered by dataset, split and grade, and shows the true grade next to the prediction.
+  The data is found at `data/` automatically, or run `python run.py --data /path/to/data`.
+  Each photo says what the models did with it (APTOS training photo, held-out test photo, external IDRiD photo).
 * Grading: M15 EfficientNet-B3 when its checkpoint is present, else M6 MobileNetV3 (`--triage-preset` in `scripts/m9_serve.py`).
 * Every number on the page comes from the models or from `reports/`; a missing model is reported, not replaced.
 * The original dashboard is at `/classic`. Docker: `docker build -t dr-pinn . && docker run -p 7860:7860 dr-pinn`

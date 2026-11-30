@@ -47,6 +47,11 @@ class ServiceConfig:
     mc_samples: int = 50
     max_upload_mb: float = 25.0
     av_method: str = "vote"  # artery/vein per vessel segment (M12); "threshold" reproduces M7 exactly
+    data_dir: Path | None = None  # datasets for the website's browser; default <project>/data
+
+    @property
+    def data_root(self) -> Path:
+        return Path(self.data_dir) if self.data_dir else Path(self.project) / "data"
 
     @property
     def triage_ckpt(self) -> Path:

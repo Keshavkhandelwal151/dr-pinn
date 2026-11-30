@@ -12,11 +12,12 @@ from pathlib import Path
 
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .. import DISCLAIMER, __version__
+from .datasets_browser import DatasetBrowser
 from .metrics import all_metrics
 from .service import Analyser, ServiceConfig
 
@@ -135,6 +136,38 @@ def create_app(analyser: Analyser | None = None, config: ServiceConfig | None = 
     @app.post("/api/simulate")
     def simulate_route(req: SimulationRequest) -> dict:
         return simulate(req)
+
+    browser = DatasetBrowser(config.data_root)
+
+    @app.get("/api/datasets")
+    def datasets_status() -> dict:
+        return browser.status()
+
+    @app.get("/api/datasets/photos")
+    def datasets_photos(dataset: str = "", split: str = "", grade: int | None = None, offset: int = 0,
+                        limit: int = 50) -> dict:
+        return browser.list(dataset, split, grade, offset, limit)
+
+    @app.get("/api/datasets/photo/{idx}")
+    def datasets_photo(idx: int):
+        p = browser.path(idx)
+        if p is None:
+            raise HTTPException(404, "No such photo in the dataset manifest, or the file is missing.")
+        if p.suffix.lower() in (".jpg", ".jpeg", ".png"):
+            return FileResponse(p)
+        from PIL import Image  # TIFF etc.: browsers cannot show them, so send PNG
+
+        buf = io.BytesIO()
+        with Image.open(p) as im:
+            im.convert("RGB").save(buf, "PNG")
+        return Response(buf.getvalue(), media_type="image/png")
+
+    @app.get("/api/datasets/info/{idx}")
+    def datasets_info(idx: int) -> dict:
+        it = browser.item(idx)
+        if it is None:
+            raise HTTPException(404, "No such photo.")
+        return it
 
     @app.get("/api/health")
     def health() -> dict:
